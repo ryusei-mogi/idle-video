@@ -604,6 +604,8 @@ if let icon = NSImage(systemSymbolName: "mountain.2.fill", accessibilityDescript
 }
 statusItem.button?.toolTip = "空撮"
 let menu = NSMenu()
+menu.autoenablesItems = false
+let brightnessMenu = BrightnessMenu(menu: menu)
 let playItem = NSMenuItem(title: "今すぐ再生", action: #selector(Controller.playNow), keyEquivalent: "s")
 playItem.keyEquivalentModifierMask = [.option]
 playItem.target = controller
@@ -613,12 +615,46 @@ ecoItem.keyEquivalentModifierMask = [.option]
 ecoItem.target = controller
 menu.addItem(ecoItem)
 menu.addItem(.separator())
+// 明るさキーの許可がないときだけ出す
+final class KeyPermission: NSObject {
+    @objc func open() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+}
+let keyPermission = KeyPermission()
+let permItem = NSMenuItem(title: "明るさキーを外部ディスプレイにも効かせる（許可が要る）…", action: #selector(KeyPermission.open), keyEquivalent: "")
+permItem.target = keyPermission
+menu.addItem(permItem)
+let permissionSeparator = NSMenuItem.separator()
+menu.addItem(permissionSeparator)
 let quitItem = NSMenuItem(title: "終了（次のログインで再び起動）", action: #selector(Controller.quit), keyEquivalent: "")
 quitItem.target = controller
 menu.addItem(quitItem)
 statusItem.menu = menu
 
 registerHotKeys(controller)
+
+// 明るさキー：許可があれば始める。なければ一度だけ許可のダイアログを出し、許可されたら 5 秒以内に始める
+BrightnessKeys.shared.wakeFromEco = { [weak controller] in
+    guard let controller, controller.dark else { return false }
+    controller.hide(reason: "brightness key")
+    return true
+}
+BrightnessKeys.shared.start(prompt: true)
+func updateKeyPermissionItem() {
+    let keys = BrightnessKeys.shared
+    permItem.isHidden = keys.active
+    permissionSeparator.isHidden = keys.active
+    permItem.title = keys.trusted
+        ? "明るさキーのアクセシビリティ設定を開く…"
+        : "明るさキーを外部ディスプレイにも効かせる（許可が要る）…"
+}
+updateKeyPermissionItem()
+let keyTimer = Timer(timeInterval: 5, repeats: true) { _ in
+    BrightnessKeys.shared.start(prompt: false)
+    updateKeyPermissionItem()
+}
+RunLoop.main.add(keyTimer, forMode: .common)
 
 // launchctl kill SIGUSR1 gui/$(id -u)/local.workos.pa32qcv-idle-video
 signal(SIGUSR1, SIG_IGN)

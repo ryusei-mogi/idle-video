@@ -14,7 +14,7 @@ stage="$(mktemp -d "${TMPDIR:-/tmp}/pa32qcv-install.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
 xcrun swiftc -O -warnings-as-errors -module-cache-path "$stage/module-cache" \
-  Sources/AerialLibrary.swift Sources/Backlight.swift Sources/main.swift -o "$stage/pa32qcv-idle-video"
+  Sources/AerialLibrary.swift Sources/Backlight.swift Sources/BrightnessMenu.swift Sources/BrightnessKeys.swift Sources/main.swift -o "$stage/pa32qcv-idle-video"
 "$stage/pa32qcv-idle-video" --selftest
 
 /usr/bin/plutil -create xml1 "$stage/agent.plist"

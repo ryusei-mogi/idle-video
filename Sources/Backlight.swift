@@ -17,10 +17,38 @@ func IOAVServiceWriteI2C(_ service: IOAVServiceRef, _ chipAddress: UInt32, _ dat
 @_silgen_name("IOAVServiceCopyEDID")
 func IOAVServiceCopyEDID(_ service: IOAVServiceRef, _ edid: UnsafeMutablePointer<Unmanaged<CFData>?>) -> IOReturn
 
+/// DDC/CI は 1 本の列で順に送る（同時に送ると I2C の応答が混ざる）。
+let ddcQueue = DispatchQueue(label: "ddc")
+
+struct DisplayHardwareID {
+    let vendor: UInt32
+    let model: UInt32
+    let serial: UInt32
+
+    init(screen id: CGDirectDisplayID) {
+        vendor = CGDisplayVendorNumber(id)
+        model = CGDisplayModelNumber(id)
+        serial = CGDisplaySerialNumber(id)
+    }
+
+    init(edid: UnsafeBufferPointer<UInt8>) {
+        vendor = UInt32(edid[8]) << 8 | UInt32(edid[9])
+        model = UInt32(edid[10]) | UInt32(edid[11]) << 8
+        serial = (12..<16).reduce(0) { $0 | UInt32(edid[$1]) << (8 * ($1 - 12)) }
+    }
+
+    var hasSerial: Bool { serial != 0 && serial != .max }
+
+    func sameModel(as other: DisplayHardwareID) -> Bool {
+        vendor != 0 && vendor == other.vendor && model == other.model
+    }
+}
+
 struct ExternalDisplay {
     let entryID: UInt64
     let service: IOAVServiceRef
     let identity: String?
+    let hardwareID: DisplayHardwareID?
 
     static func all() -> [ExternalDisplay] {
         var out: [ExternalDisplay] = []
@@ -33,17 +61,42 @@ struct ExternalDisplay {
             guard loc == "External", let av = IOAVServiceCreateWithService(kCFAllocatorDefault, s)?.takeRetainedValue() else { continue }
             var id: UInt64 = 0
             guard IORegistryEntryGetRegistryEntryID(s, &id) == KERN_SUCCESS else { continue }
-            out.append(ExternalDisplay(entryID: id, service: av, identity: identity(of: av)))
+            let (identity, hardwareID) = identifiers(of: av)
+            out.append(ExternalDisplay(entryID: id, service: av, identity: identity, hardwareID: hardwareID))
         }
         return out
     }
 
-    private static func identity(of service: IOAVServiceRef) -> String? {
+    /// 対応が一意な画面だけを返す。順番が変わっても別の画面へ送らない。
+    static func match(_ screens: [CGDirectDisplayID: DisplayHardwareID]) -> [CGDirectDisplayID: ExternalDisplay] {
+        let displays = all().filter { $0.hardwareID != nil }
+        var result: [CGDirectDisplayID: ExternalDisplay] = [:]
+        for (id, screen) in screens {
+            let sameModel = displays.filter { $0.hardwareID.map(screen.sameModel) == true }
+            let sameModelScreens = screens.values.filter(screen.sameModel)
+            if screen.hasSerial {
+                let exact = sameModel.filter { $0.hardwareID?.serial == screen.serial }
+                if exact.count == 1, sameModelScreens.filter({ $0.serial == screen.serial }).count == 1 {
+                    result[id] = exact.first
+                    continue
+                }
+            }
+            if sameModel.count == 1, sameModelScreens.count == 1,
+               let display = sameModel.first, let hardware = display.hardwareID,
+               !screen.hasSerial || !hardware.hasSerial {
+                result[id] = display
+            }
+        }
+        return result
+    }
+
+    private static func identifiers(of service: IOAVServiceRef) -> (String?, DisplayHardwareID?) {
         var edid: Unmanaged<CFData>?
-        guard IOAVServiceCopyEDID(service, &edid) == KERN_SUCCESS, let edid else { return nil }
+        guard IOAVServiceCopyEDID(service, &edid) == KERN_SUCCESS, let edid else { return (nil, nil) }
         let data = edid.takeRetainedValue()
-        guard CFDataGetLength(data) >= 128, let bytes = CFDataGetBytePtr(data) else { return nil }
+        guard CFDataGetLength(data) >= 128, let bytes = CFDataGetBytePtr(data) else { return (nil, nil) }
         let base = UnsafeBufferPointer(start: bytes, count: 128)
+        let hardware = DisplayHardwareID(edid: base)
         let binarySerial = base[12..<16]
         let serial: Data
         if binarySerial.contains(where: { $0 != 0 }) && binarySerial.contains(where: { $0 != 255 }) {
@@ -51,13 +104,13 @@ struct ExternalDisplay {
         } else {
             guard let offset = stride(from: 54, to: 126, by: 18).first(where: {
                 base[$0] == 0 && base[$0 + 1] == 0 && base[$0 + 3] == 0xff
-            }) else { return nil }
+            }) else { return (nil, hardware) }
             let value = base[(offset + 5)..<(offset + 18)].prefix { $0 != 0 && $0 != 10 }
-            guard value.contains(where: { $0 != 32 && $0 != 48 && $0 != 255 }) else { return nil }
+            guard value.contains(where: { $0 != 32 && $0 != 48 && $0 != 255 }) else { return (nil, hardware) }
             serial = Data(value)
         }
         let digest = SHA256.hash(data: Data(base[8..<12]) + serial)
-        return "edid:" + digest.map { String(format: "%02x", $0) }.joined()
+        return ("edid:" + digest.map { String(format: "%02x", $0) }.joined(), hardware)
     }
 
     func read(_ code: UInt8) -> (current: Int, max: Int)? {
@@ -74,6 +127,16 @@ struct ExternalDisplay {
             usleep(50_000)
         }
         return nil
+    }
+
+    /// 確かめずに 1 回だけ送る（スライダーやキーで動かしている間用）。
+    @discardableResult
+    func send(_ code: UInt8, _ value: Int) -> Bool {
+        var p: [UInt8] = [0x84, 0x03, code, UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF), 0]
+        p[5] = 0x6E ^ 0x51 ^ p[0] ^ p[1] ^ p[2] ^ p[3] ^ p[4]
+        let result = p.withUnsafeMutableBytes { IOAVServiceWriteI2C(service, 0x37, 0x51, $0.baseAddress!, 6) }
+        usleep(40_000)
+        return result == KERN_SUCCESS
     }
 
     /// 書いたあと読み直して、値が入ったかを確かめる。
@@ -119,7 +182,7 @@ enum BuiltinBrightness {
 final class BacklightSaver {
     static let stateURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/PA32QCV Idle Video/saved-brightness.json")
-    private let queue = DispatchQueue(label: "ddc")
+    private let queue = ddcQueue
     /// ディスプレイの識別子 → 元の明るさ。queue の上だけで触る。
     private var saved: [String: Int] = [:]
 
