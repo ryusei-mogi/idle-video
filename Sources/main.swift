@@ -3,14 +3,14 @@ import AVFoundation
 import Carbon.HIToolbox
 import CoreGraphics
 
-// 操作がない時間が続いたら、PA32QCV だけを覆うウインドウで Apple 純正の空撮を流す。
+// 操作がない時間が続いたら、すべての画面（--screen で絞れる）を覆うウインドウで Apple 純正の空撮を流す。
 // macOS のスクリーンセーバーではないので、パスワード要求（ロック）は起こさない。
 // 入力があれば閉じる。手動ロック中・ディスプレイのスリープ中は出さず、解除・復帰後に待ち時間を取り直す。
 // 1 本終わるごとに次の映像へ切り替え、再生中に次を先読みする。
-// 手動再生：メニューバー「PA32QCV → 今すぐ再生」、Option + S、SIGUSR1。
-// ログはディスクに保存しない（対話端末から起動したときだけ標準エラーに出す）。
+// 手動再生：メニューバーの山のアイコン →「今すぐ再生」、Option + S、SIGUSR1。
+// ログはディスクに保存しない（対話端末から起動したとき・--verbose のときだけ標準エラーに出す）。
 
-let interactive = isatty(STDERR_FILENO) == 1
+let interactive = isatty(STDERR_FILENO) == 1 || CommandLine.arguments.contains("--verbose")
 
 func log(_ s: String) {
     guard interactive else { return }
@@ -23,7 +23,8 @@ func log(_ s: String) {
 struct Options {
     var idleSeconds: Double = 300
     var preloadSeconds: Double = 5
-    var screenName = "PA32QCV"
+    /// 空ならすべての画面を覆う。指定すると、画面名にこの文字を含む画面だけを覆う。
+    var screenName = ""
     var selftest = false
     /// 試験用：表示中、この秒数ごとに次の映像へ進める（0 は使わない）
     var advanceAfter: Double = 0
@@ -75,10 +76,14 @@ final class Controller: NSObject {
     let library: AerialLibrary
     /// 再生中に次の映像を先読みして、切り替えで黒くならないようにする。
     let player = AVQueuePlayer()
-    var window: NSWindow?
+    var windows: [NSWindow] = []
     var aerials: [ObjectIdentifier: Aerial] = [:]
     var statusObs: [ObjectIdentifier: NSKeyValueObservation] = [:]
     var currentObs: NSKeyValueObservation?
+    var rateObs: NSKeyValueObservation?
+    var metadataTask: Task<Void, Never>?
+    var metadataCandidate: Aerial?
+    var playingLogged = false
     var current: Aerial? { player.currentItem.flatMap { aerials[ObjectIdentifier($0)] } }
     var ready = false
     var preparing = false
@@ -93,6 +98,11 @@ final class Controller: NSObject {
     var baseline = Date()
     var missingScreenLogged = false
     var lastAdvance = Date()
+    /// 表示中に再生が止まった（読み込み待ちの）時刻
+    var stalledSince: Date?
+    /// 最初の 1 本を読み込み始めた時刻（先読みが古くなったら読み直す）
+    var warmedAt = Date()
+    static let minWidth: CGFloat = 3840, minHeight: CGFloat = 2160, minDuration = 30.0
 
     init(opts: Options, library: AerialLibrary) {
         self.opts = opts
@@ -103,6 +113,13 @@ final class Controller: NSObject {
         player.actionAtItemEnd = .advance
         currentObs = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.currentChanged() }
+        }
+        rateObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.showing, !self.playingLogged, p.timeControlStatus == .playing else { return }
+                self.playingLogged = true
+                log(String(format: "playing: %.3fs after show", Date().timeIntervalSince(self.shownAt)))
+            }
         }
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -118,19 +135,79 @@ final class Controller: NSObject {
     /// 自動再生に使う「操作がない時間」。解除・復帰からの経過時間を超えない。
     func idle() -> Double { min(hidIdleTime(), Date().timeIntervalSince(baseline)) }
 
-    func targetScreen() -> NSScreen? {
-        NSScreen.screens.first { $0.localizedName.contains(opts.screenName) }
+    func targetScreens() -> [NSScreen] {
+        opts.screenName.isEmpty ? NSScreen.screens
+            : NSScreen.screens.filter { $0.localizedName.contains(opts.screenName) }
     }
 
     /// 映像を列の最後に足す。読めなければ予備の映像に差し替える。
     func enqueue(_ a: Aerial) {
-        let item = AVPlayerItem(url: a.playURL)
+        guard metadataTask == nil else { return }
+        let asset = AVURLAsset(url: a.playURL)
+        metadataCandidate = a
+        metadataTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let duration = try await asset.load(.duration).seconds
+                let track = try await asset.loadTracks(withMediaType: .video).first
+                let naturalSize = try await track?.load(.naturalSize) ?? .zero
+                let transform = try await track?.load(.preferredTransform) ?? .identity
+                guard !Task.isCancelled else { return }
+                self.metadataTask = nil
+                self.metadataCandidate = nil
+                let size = CGRect(origin: .zero, size: naturalSize).applying(transform).standardized.size
+                guard size.width >= Self.minWidth, size.height >= Self.minHeight, duration >= Self.minDuration else {
+                    log(String(format: "skip: %@ %.0fx%.0f %.1fs（4K 未満か短すぎる）", a.label, size.width, size.height, duration))
+                    self.library.excluded.insert(a.id)
+                    if let next = self.library.next() { self.enqueue(next) }
+                    return
+                }
+                self.insert(a, asset: asset)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.metadataTask = nil
+                self.metadataCandidate = nil
+                log("failed: \(a.label) \(error.localizedDescription)")
+                if a.id == AerialLibrary.fallbackID { self.library.excluded.insert(a.id) }
+                self.enqueueFallback(after: a)
+            }
+        }
+    }
+
+    func insert(_ a: Aerial, asset: AVURLAsset) {
+        let item = AVPlayerItem(asset: asset)
         let key = ObjectIdentifier(item)
         aerials[key] = a
         statusObs[key] = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async { self?.statusChanged(item) }
         }
+        let wasEmpty = player.currentItem == nil
         player.insert(item, after: nil)
+        if showing, wasEmpty { player.play() }
+    }
+
+    func clearQueue() {
+        metadataTask?.cancel()
+        metadataTask = nil
+        metadataCandidate = nil
+        player.removeAllItems()
+        aerials.removeAll()
+        statusObs.removeAll()
+    }
+
+    func enqueueFallback(after failed: Aerial?) {
+        if let fb = localFallback, failed?.id != fb.id {
+            log("fallback: \(fb.label)")
+            enqueue(fb)
+        } else if let next = library.next() {
+            enqueue(next)
+        }
+    }
+
+    var localFallback: Aerial? {
+        guard let fb = library.fallback, fb.playURL.isFileURL,
+              !library.excluded.contains(fb.id) else { return nil }
+        return fb
     }
 
     func forget(_ item: AVPlayerItem) {
@@ -143,10 +220,29 @@ final class Controller: NSObject {
         guard let a = aerials[ObjectIdentifier(item)] else { return }
         switch item.status {
         case .readyToPlay:
-            log("ready: \(a.label) [\(a.category)] \(a.playURL.isFileURL ? "local" : "remote")")
+            let size = item.presentationSize
+            let dur = item.duration.seconds
+            if size.width < Self.minWidth || size.height < Self.minHeight || !(dur >= Self.minDuration) {
+                log(String(format: "skip: %@ %.0fx%.0f %.1fs（4K 未満か短すぎる）", a.label, size.width, size.height, dur))
+                library.excluded.insert(a.id)
+                let wasCurrent = item === player.currentItem
+                player.remove(item)
+                forget(item)
+                if let n = library.next() { enqueue(n) }
+                if wasCurrent { loadStarted = Date() }
+                return
+            }
+            log(String(format: "ready: %@ [%@] %@ %.0fx%.0f %.0fs", a.label, a.category, a.playURL.isFileURL ? "local" : "remote", size.width, size.height, dur))
             if item === player.currentItem {
                 ready = true
                 preparing = false
+                // 表示前なら、最初のコマまで溜めておき、出した瞬間に動き出すようにする
+                if !showing, player.rate == 0 {
+                    let t0 = Date()
+                    player.preroll(atRate: 1) { ok in
+                        log(String(format: "preroll: %@ %.3fs", ok ? "ok" : "ng", Date().timeIntervalSince(t0)))
+                    }
+                }
                 showIfRequested()
             }
         case .failed:
@@ -162,12 +258,8 @@ final class Controller: NSObject {
         let wasCurrent = item === player.currentItem
         player.remove(item)
         forget(item)
-        if let fb = library.fallback, failed != fb {
-            log("fallback: \(fb.label)")
-            enqueue(fb)
-        } else if let n = library.next() {
-            enqueue(n)
-        }
+        if let failed, failed.id == AerialLibrary.fallbackID { library.excluded.insert(failed.id) }
+        enqueueFallback(after: failed)
         if wasCurrent { loadStarted = Date() }
     }
 
@@ -190,10 +282,12 @@ final class Controller: NSObject {
 
     /// 最初の 1 本を読み込む（自動再生の少し前、手動再生のとき）。
     func startFirst() {
-        guard let a = library.next() ?? library.fallback else { return }
+        guard metadataTask == nil else { return }
+        guard let a = library.next() ?? localFallback else { return }
         ready = false
         preparing = true
         loadStarted = Date()
+        warmedAt = Date()
         enqueue(a)
     }
 
@@ -203,21 +297,30 @@ final class Controller: NSObject {
         self.manual = manual
         showRequested = true
         if player.currentItem == nil { startFirst() }
-        showIfRequested()
+        // 手動再生は、用意ができていなくてもすぐ画面を覆い、用意でき次第流す
+        if manual { showRequested = true; showNow() } else { showIfRequested() }
     }
 
     func showIfRequested() {
-        guard showRequested, ready, !showing, !displaysAsleep, !screenIsLocked() else { return }
-        guard let screen = targetScreen() else {
+        guard showRequested, ready, !showing else { return }
+        showNow()
+    }
+
+    func showNow() {
+        guard !showing, !displaysAsleep, !screenIsLocked() else { return }
+        let screens = targetScreens()
+        guard !screens.isEmpty else {
             if !missingScreenLogged { log("screen not found: \(opts.screenName)"); missingScreenLogged = true }
             showRequested = false
             return
         }
         missingScreenLogged = false
-        show(on: screen)
+        show(on: screens)
     }
 
-    func show(on screen: NSScreen) {
+    /// 1 つのプレーヤーを全部の画面のウインドウで共有し、同じ映像を流す。
+    func show(on screens: [NSScreen]) {
+        for screen in screens {
         let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
         w.level = .screenSaver
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -231,15 +334,18 @@ final class Controller: NSObject {
         w.contentView = v
         w.setFrame(screen.frame, display: true)
         w.orderFrontRegardless()
-        window = w
+        windows.append(w)
+        }
         showing = true
         showRequested = false
         shownAt = Date()
         lastAdvance = Date()
+        stalledSince = nil
+        playingLogged = false
         player.play()
         // 再生中に次の映像を先読みする
         if player.items().count < 2, let n = library.next() { enqueue(n) }
-        log(String(format: "show(%@): idle=%.3fs %@", manual ? "manual" : "auto", hidIdleTime(), current?.label ?? "-"))
+        log(String(format: "show(%@): idle=%.3fs screens=%d %@", manual ? "manual" : "auto", hidIdleTime(), windows.count, current?.label ?? "-"))
     }
 
     func hide(reason: String) {
@@ -247,15 +353,14 @@ final class Controller: NSObject {
         guard showing else { return }
         showing = false
         player.pause()
-        player.removeAllItems()
-        aerials.removeAll()
-        statusObs.removeAll()
+        clearQueue()
         ready = false
         preparing = false
-        window?.orderOut(nil)
-        window?.contentView = nil
-        window = nil
+        for w in windows { w.orderOut(nil); w.contentView = nil }
+        windows.removeAll()
         log("hide: \(reason)")
+        // 次の手動再生・自動再生ですぐ出せるよう、最初の 1 本を読んでおく
+        if !displaysAsleep && !screenIsLocked() { startFirst() }
     }
 
     @objc func tick() {
@@ -264,9 +369,13 @@ final class Controller: NSObject {
         wasLocked = locked
 
         // 最初の 1 本が 20 秒で読めなければ予備へ
-        if preparing, !ready, Date().timeIntervalSince(loadStarted) > 20, let item = player.currentItem {
-            log("timeout: \(current?.label ?? "-")")
-            replaceWithFallback(item)
+        if preparing, !ready, Date().timeIntervalSince(loadStarted) > 20 {
+            let stalled = current ?? metadataCandidate
+            log("timeout: \(stalled?.label ?? "metadata")")
+            clearQueue()
+            if let stalled, stalled.id == AerialLibrary.fallbackID { library.excluded.insert(stalled.id) }
+            loadStarted = Date()
+            enqueueFallback(after: stalled)
         }
 
         if showing {
@@ -276,7 +385,8 @@ final class Controller: NSObject {
             let h = hidIdleTime()
             if sinceShow > grace, h < sinceShow - grace { hide(reason: String(format: "input (idle=%.2fs)", h)) }
             else if locked { hide(reason: "locked") }
-            else if targetScreen() == nil { hide(reason: "screen gone") }
+            else if targetScreens().count != windows.count { hide(reason: "screens changed") }
+            else if stalledTooLong() { skipStalled() }
             else if opts.advanceAfter > 0, Date().timeIntervalSince(lastAdvance) > opts.advanceAfter {
                 lastAdvance = Date()
                 player.advanceToNextItem()
@@ -289,8 +399,12 @@ final class Controller: NSObject {
         }
 
         let i = idle()
-        // 300 秒の少し前（既定 5 秒前）から読み込む
-        if i >= opts.idleSeconds - opts.preloadSeconds, player.currentItem == nil {
+        // 最初の 1 本はいつも読んでおく（⌥S ですぐ出すため）。30 分たったら読み直す。
+        if player.currentItem == nil {
+            startFirst()
+        } else if Date().timeIntervalSince(warmedAt) > 1800, !showRequested, i < opts.idleSeconds - opts.preloadSeconds {
+            log("rewarm")
+            clearQueue()
             startFirst()
         }
         if i >= opts.idleSeconds, !showRequested {
@@ -298,6 +412,32 @@ final class Controller: NSObject {
         } else if showRequested, !manual, i < opts.idleSeconds {
             showRequested = false   // 用意を待つ間に操作された
         }
+    }
+
+    /// 表示中に 3 秒以上止まっている（読み込み待ちで 1 コマ目のまま）か。
+    func stalledTooLong() -> Bool {
+        let waiting = !preparing && player.timeControlStatus != .playing
+        if !waiting { stalledSince = nil; return false }
+        if stalledSince == nil { stalledSince = Date() }
+        return Date().timeIntervalSince(stalledSince!) > 3
+    }
+
+    /// 止まった映像を飛ばす。次が用意できていれば次へ、なければ保存済みの予備へ。
+    func skipStalled() {
+        stalledSince = nil
+        log("stall: \(current?.label ?? "-")")
+        let items = player.items()
+        if items.count >= 2, items[1].status == .readyToPlay {
+            player.advanceToNextItem()
+        } else {
+            let stalled = current
+            clearQueue()
+            ready = false
+            preparing = true
+            loadStarted = Date()
+            enqueueFallback(after: stalled)
+        }
+        player.play()
     }
 
     // MARK: 手動再生
@@ -374,9 +514,15 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = Controller(opts: opts, library: library)
 
-// メニューバー「PA32QCV → 今すぐ再生」
-let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-statusItem.button?.title = "PA32QCV"
+// メニューバーの山のアイコン →「今すぐ再生」
+let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+if let icon = NSImage(systemSymbolName: "mountain.2.fill", accessibilityDescription: "空撮") {
+    icon.isTemplate = true
+    statusItem.button?.image = icon
+} else {
+    statusItem.button?.title = "空撮"
+}
+statusItem.button?.toolTip = "空撮"
 let menu = NSMenu()
 let playItem = NSMenuItem(title: "今すぐ再生", action: #selector(Controller.playNow), keyEquivalent: "s")
 playItem.keyEquivalentModifierMask = [.option]
@@ -395,7 +541,7 @@ let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
 usr1.setEventHandler { controller.playNow() }
 usr1.resume()
 
-log("start: idle=\(opts.idleSeconds)s screen=\(opts.screenName) catalog=\(library.all.count)")
+log("start: idle=\(opts.idleSeconds)s screen=\(opts.screenName.isEmpty ? "all" : opts.screenName) catalog=\(library.all.count)")
 let timer = Timer(timeInterval: 0.25, target: controller, selector: #selector(Controller.tick), userInfo: nil, repeats: true)
 RunLoop.main.add(timer, forMode: .common)
 app.run()

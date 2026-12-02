@@ -32,6 +32,8 @@ final class AerialLibrary {
     let all: [Aerial]
     let fallback: Aerial?
     private var bag: [Aerial] = []
+    /// 4K 未満・短すぎる・読めないと分かった映像。以後は選ばない。
+    var excluded: Set<String> = []
     private var last: Aerial?
 
     init() throws {
@@ -62,15 +64,24 @@ final class AerialLibrary {
 
     /// 全部を一巡するまで同じ映像を出さない。一巡の境目でも同じ映像を続けない。
     func next() -> Aerial? {
+        if all.allSatisfy({ excluded.contains($0.id) }) { return nil }
+        while let a = draw() {
+            if !excluded.contains(a.id) {
+                last = a
+                return a
+            }
+        }
+        return nil
+    }
+
+    private func draw() -> Aerial? {
         if bag.isEmpty {
-            bag = all.shuffled()
+            bag = all.filter { !excluded.contains($0.id) }.shuffled()
             if bag.count > 1, let l = last, bag.first == l {
                 bag.swapAt(0, Int.random(in: 1..<bag.count))
             }
         }
         guard !bag.isEmpty else { return nil }
-        let a = bag.removeFirst()
-        last = a
-        return a
+        return bag.removeFirst()
     }
 }
