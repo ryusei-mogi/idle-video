@@ -1,24 +1,19 @@
 import AppKit
 import ApplicationServices
-import Carbon.HIToolbox
 import CoreGraphics
 
-// 明るさキー（F1／F2、fn+F1／F2）を、マウスカーソルがある画面に効かせる。
-// カーソルが外部ディスプレイにあるときだけキーを横取りし、DDC/CI（VCP 0x10）で明るさを変える。
+// 明るさ専用キーを、マウスカーソルがある画面に効かせる。
+// 標準のファンクションキー設定では、fn+F1／F2 が明るさ専用キーになる。
+// カーソルが調整できる外部ディスプレイにあるときだけ、キーを受け取る。
 // 内蔵ディスプレイにあるときは何もせず、いつもどおり macOS に渡す。
 // キーの横取り（CGEventTap）には「アクセシビリティ」の許可が要る。
 
 final class BrightnessKeys {
-    private enum Key: Hashable {
-        case media(Int)
-        case function(Int64)
-    }
-
     static let shared = BrightnessKeys()
     private var tap: CFMachPort?
     private var routes: [CGDirectDisplayID: BrightnessControl] = [:]
     private var routeVersion = 0
-    private var capturedKeys: Set<Key> = []
+    private var capturedKeys: Set<Int> = []
     private var pending: [CGDirectDisplayID: (regular: Int, fine: Int, frame: NSRect)] = [:]
     private var adjusting = false
     private let hud = BrightnessHUD()
@@ -59,10 +54,7 @@ final class BrightnessKeys {
             if routes.isEmpty { refreshRoutes() }
             return
         }
-        // ファンクションキーとして送られる設定でも F1/F2 を扱う。
-        let mask = (CGEventMask(1) << 14) // NX_SYSDEFINED
-            | (CGEventMask(1) << CGEventType.keyDown.rawValue)
-            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+        let mask = CGEventMask(1) << 14 // NX_SYSDEFINED
         let me = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, ctx in
@@ -84,43 +76,22 @@ final class BrightnessKeys {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        if type == .keyDown || type == .keyUp {
-            let code = event.getIntegerValueField(.keyboardEventKeycode)
-            guard code == Int64(kVK_F1) || code == Int64(kVK_F2) else { return Unmanaged.passUnretained(event) }
-            let key = Key.function(code)
-            if type == .keyUp {
-                return capturedKeys.remove(key) != nil ? nil : Unmanaged.passUnretained(event)
-            }
-            if event.getIntegerValueField(.keyboardEventAutorepeat) != 0, !capturedKeys.contains(key) {
-                return Unmanaged.passUnretained(event)
-            }
-            let modifiers = event.flags.intersection([.maskShift, .maskAlternate, .maskCommand, .maskControl])
-            let fine = modifiers == [.maskAlternate, .maskShift]
-            guard modifiers.isEmpty || fine else { return Unmanaged.passUnretained(event) }
-            return adjustFromKey(key, up: code == Int64(kVK_F2), fine: fine, event: event)
-        }
-
         guard type.rawValue == 14, let ns = NSEvent(cgEvent: event), ns.type == .systemDefined,
               ns.subtype.rawValue == 8 else { return Unmanaged.passUnretained(event) }
         let code = (ns.data1 & 0xFFFF0000) >> 16
         let phase = (ns.data1 & 0xFF00) >> 8
         // NX_KEYTYPE_BRIGHTNESS_UP = 2, NX_KEYTYPE_BRIGHTNESS_DOWN = 3
         guard code == 2 || code == 3 else { return Unmanaged.passUnretained(event) }
-        let key = Key.media(code)
         if phase == 0xB {
-            return capturedKeys.remove(key) != nil ? nil : Unmanaged.passUnretained(event)
+            return capturedKeys.remove(code) != nil ? nil : Unmanaged.passUnretained(event)
         }
         guard phase == 0xA else { return Unmanaged.passUnretained(event) }
         let fine = ns.modifierFlags.contains(.option) && ns.modifierFlags.contains(.shift)
-        return adjustFromKey(key, up: code == 2, fine: fine, event: event)
-    }
-
-    private func adjustFromKey(_ key: Key, up: Bool, fine: Bool, event: CGEvent) -> Unmanaged<CGEvent>? {
         guard let screen = Self.screenUnderCursor(), routes[Self.displayID(screen)] != nil else {
             return Unmanaged.passUnretained(event)
         }
-        capturedKeys.insert(key)
-        if wakeFromEco?() != true { adjust(up: up, fine: fine, screen: screen) }
+        capturedKeys.insert(code)
+        if wakeFromEco?() != true { adjust(up: code == 2, fine: fine, screen: screen) }
         return nil // 外部ディスプレイの分は macOS に渡さない（内蔵が変わらないように）
     }
 
