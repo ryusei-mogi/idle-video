@@ -8,6 +8,7 @@ import CoreGraphics
 // 入力があれば閉じる。手動ロック中・ディスプレイのスリープ中は出さず、解除・復帰後に待ち時間を取り直す。
 // 1 本終わるごとに次の映像へ切り替え、再生中に次を先読みする。
 // 手動再生：メニューバーの山のアイコン →「今すぐ再生」、Option + S、SIGUSR1。
+// 今すぐ節電：メニュー「今すぐ節電」、Option + E、SIGUSR2。真っ黒にして外部・内蔵ディスプレイの明るさを 0 にする。
 // ログはディスクに保存しない（対話端末から起動したとき・--verbose のときだけ標準エラーに出す）。
 
 let interactive = isatty(STDERR_FILENO) == 1 || CommandLine.arguments.contains("--verbose")
@@ -28,6 +29,8 @@ struct Options {
     var selftest = false
     /// 試験用：表示中、この秒数ごとに次の映像へ進める（0 は使わない）
     var advanceAfter: Double = 0
+    /// 節電：空撮をこの秒数流したら、映像を止めて真っ黒にし、外部ディスプレイの明るさを 0 にする（0 は使わない）
+    var darkAfter: Double = 1800
 
     init(_ args: [String]) {
         var i = 1
@@ -37,6 +40,11 @@ struct Options {
             case "--screen": i += 1; screenName = args[i]
             case "--selftest": selftest = true
             case "--advance-after": i += 1; advanceAfter = Double(args[i]) ?? 0
+            case "--dark-after":
+                if i + 1 < args.count, let seconds = Double(args[i + 1]), seconds.isFinite, seconds >= 0 {
+                    darkAfter = seconds
+                    i += 1
+                }
             default: break
             }
             i += 1
@@ -44,10 +52,9 @@ struct Options {
     }
 }
 
-func hidIdleTime() -> Double {
-    let anyInput = CGEventType(rawValue: UInt32.max)!
-    return min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInput),
-               CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput))
+func hidIdleTime(eventType: CGEventType = CGEventType(rawValue: UInt32.max)!) -> Double {
+    min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: eventType),
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType))
 }
 
 func screenIsLocked() -> Bool {
@@ -102,7 +109,17 @@ final class Controller: NSObject {
     var stalledSince: Date?
     /// 最初の 1 本を読み込み始めた時刻（先読みが古くなったら読み直す）
     var warmedAt = Date()
+    /// 節電中（映像を止め、明るさを 0 にした）
+    var darkSince: Date?
+    var dark: Bool { darkSince != nil }
+    var quitting = false
+    let backlight = BacklightSaver()
+    var lastRestoreTry = Date.distantPast
     static let minWidth: CGFloat = 3840, minHeight: CGFloat = 2160, minDuration = 30.0
+    static let wakeEvents: [CGEventType] = [
+        .keyDown, .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel
+    ]
 
     init(opts: Options, library: AerialLibrary) {
         self.opts = opts
@@ -270,7 +287,7 @@ final class Controller: NSObject {
         for k in aerials.keys where !live.contains(k) { aerials[k] = nil; statusObs[k] = nil }
         guard let item = player.currentItem else {
             ready = false
-            if showing { startFirst() }
+            if showing && !dark { startFirst() }
             return
         }
         ready = item.status == .readyToPlay
@@ -292,7 +309,7 @@ final class Controller: NSObject {
     }
 
     func request(manual: Bool) {
-        guard !showing else { return }
+        guard !showing, !quitting else { return }
         if displaysAsleep || screenIsLocked() { return }
         self.manual = manual
         showRequested = true
@@ -306,7 +323,7 @@ final class Controller: NSObject {
         showNow()
     }
 
-    func showNow() {
+    func showNow(playVideo: Bool = true) {
         guard !showing, !displaysAsleep, !screenIsLocked() else { return }
         let screens = targetScreens()
         guard !screens.isEmpty else {
@@ -315,11 +332,11 @@ final class Controller: NSObject {
             return
         }
         missingScreenLogged = false
-        show(on: screens)
+        show(on: screens, playVideo: playVideo)
     }
 
     /// 1 つのプレーヤーを全部の画面のウインドウで共有し、同じ映像を流す。
-    func show(on screens: [NSScreen]) {
+    func show(on screens: [NSScreen], playVideo: Bool) {
         for screen in screens {
         let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
         w.level = .screenSaver
@@ -330,7 +347,7 @@ final class Controller: NSObject {
         w.isReleasedWhenClosed = false
         w.ignoresMouseEvents = true
         let v = VideoView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        v.playerLayer.player = player
+        if playVideo { v.playerLayer.player = player }
         w.contentView = v
         w.setFrame(screen.frame, display: true)
         w.orderFrontRegardless()
@@ -342,10 +359,12 @@ final class Controller: NSObject {
         lastAdvance = Date()
         stalledSince = nil
         playingLogged = false
-        player.play()
-        // 再生中に次の映像を先読みする
-        if player.items().count < 2, let n = library.next() { enqueue(n) }
-        log(String(format: "show(%@): idle=%.3fs screens=%d %@", manual ? "manual" : "auto", hidIdleTime(), windows.count, current?.label ?? "-"))
+        if playVideo {
+            player.play()
+            // 再生中に次の映像を先読みする
+            if player.items().count < 2, let n = library.next() { enqueue(n) }
+            log(String(format: "show(%@): idle=%.3fs screens=%d %@", manual ? "manual" : "auto", hidIdleTime(), windows.count, current?.label ?? "-"))
+        }
     }
 
     func hide(reason: String) {
@@ -359,17 +378,22 @@ final class Controller: NSObject {
         for w in windows { w.orderOut(nil); w.contentView = nil }
         windows.removeAll()
         log("hide: \(reason)")
+        if dark {
+            darkSince = nil
+            backlight.restore()
+        }
         // 次の手動再生・自動再生ですぐ出せるよう、最初の 1 本を読んでおく
         if !displaysAsleep && !screenIsLocked() { startFirst() }
     }
 
     @objc func tick() {
+        guard !quitting else { return }
         let locked = screenIsLocked()
         if wasLocked && !locked { baseline = Date() }
         wasLocked = locked
 
         // 最初の 1 本が 20 秒で読めなければ予備へ
-        if preparing, !ready, Date().timeIntervalSince(loadStarted) > 20 {
+        if !dark, preparing, !ready, Date().timeIntervalSince(loadStarted) > 20 {
             let stalled = current ?? metadataCandidate
             log("timeout: \(stalled?.label ?? "metadata")")
             clearQueue()
@@ -379,13 +403,22 @@ final class Controller: NSObject {
         }
 
         if showing {
+            if locked { hide(reason: "locked"); return }
+            if targetScreens().count != windows.count { hide(reason: "screens changed"); return }
+            if let darkSince {
+                // ショートカットを離す操作を除き、暗転したあとの入力ですぐ閉じる。
+                let idle = Self.wakeEvents.lazy.map { hidIdleTime(eventType: $0) }.min() ?? .infinity
+                if idle < Date().timeIntervalSince(darkSince) {
+                    hide(reason: String(format: "input (idle=%.2fs)", idle))
+                }
+                return
+            }
             // 表示したあとの入力で閉じる。手動再生はキーを離す分の 1 秒を待つ。
             let grace = manual ? 1.0 : 0.3
             let sinceShow = Date().timeIntervalSince(shownAt)
             let h = hidIdleTime()
             if sinceShow > grace, h < sinceShow - grace { hide(reason: String(format: "input (idle=%.2fs)", h)) }
-            else if locked { hide(reason: "locked") }
-            else if targetScreens().count != windows.count { hide(reason: "screens changed") }
+            else if opts.darkAfter > 0, sinceShow >= opts.darkAfter { goDark() }
             else if stalledTooLong() { skipStalled() }
             else if opts.advanceAfter > 0, Date().timeIntervalSince(lastAdvance) > opts.advanceAfter {
                 lastAdvance = Date()
@@ -396,6 +429,11 @@ final class Controller: NSObject {
         if displaysAsleep || locked {
             showRequested = false
             return
+        }
+        // 戻しきれなかった明るさ（スリープ中に閉じた、前回落ちた）を 10 秒ごとに戻し直す
+        if Date().timeIntervalSince(lastRestoreTry) > 10 {
+            lastRestoreTry = Date()
+            backlight.restore()
         }
 
         let i = idle()
@@ -412,6 +450,20 @@ final class Controller: NSObject {
         } else if showRequested, !manual, i < opts.idleSeconds {
             showRequested = false   // 用意を待つ間に操作された
         }
+    }
+
+    /// 節電：映像を止めて真っ黒にし、外部ディスプレイの明るさを 0 にする。画面はつないだままなので USB-C の給電も続く。
+    func goDark() {
+        darkSince = Date()
+        player.pause()
+        clearQueue()
+        preparing = false
+        ready = false
+        for window in windows {
+            (window.contentView as? VideoView)?.playerLayer.player = nil
+        }
+        backlight.dim()
+        log(String(format: "dark: after %.0fs", Date().timeIntervalSince(shownAt)))
     }
 
     /// 表示中に 3 秒以上止まっている（読み込み待ちで 1 コマ目のまま）か。
@@ -442,26 +494,54 @@ final class Controller: NSObject {
 
     // MARK: 手動再生
 
+    /// すぐに節電に入る（真っ黒＋明るさ 0）。触ったら元に戻る。
+    @objc func ecoNow() {
+        log("eco request")
+        guard !dark, !quitting, !displaysAsleep, !screenIsLocked() else { return }
+        if !showing {
+            manual = true
+            showNow(playVideo: false)
+            guard showing else { return }
+        }
+        goDark()
+    }
+
     @objc func playNow() {
         log("manual request")
         request(manual: true)
     }
+
+    @objc func quit() {
+        guard !quitting else { return }
+        quitting = true
+        backlight.restore { NSApp.terminate(nil) }
+    }
 }
 
-// MARK: - Option + S（Carbon のホットキー。アクセシビリティの許可は要らない）
+// MARK: - Option + S（今すぐ再生）・Option + E（今すぐ節電、Eco の E）
+// Carbon のホットキー。アクセシビリティの許可は要らない。登録している間、ほかのアプリでこのキー（ß・´）は入力されない。
 
-var hotKeyRef: EventHotKeyRef?
-func registerHotKey(_ controller: Controller) {
+var hotKeyRefs: [EventHotKeyRef?] = [nil, nil]
+func registerHotKeys(_ controller: Controller) {
     var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     let ctx = Unmanaged.passUnretained(controller).toOpaque()
-    InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
-        let c = Unmanaged<Controller>.fromOpaque(ctx!).takeUnretainedValue()
-        DispatchQueue.main.async { c.playNow() }
+    InstallEventHandler(GetApplicationEventTarget(), { _, event, ctx in
+        var hk = EventHotKeyID()
+        let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                       nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
+        guard status == noErr, hk.signature == OSType(0x50413332), (hk.id == 1 || hk.id == 2), let ctx else {
+            return OSStatus(eventNotHandledErr)
+        }
+        let c = Unmanaged<Controller>.fromOpaque(ctx).takeUnretainedValue()
+        let isEco = hk.id == 2
+        DispatchQueue.main.async { if isEco { c.ecoNow() } else { c.playNow() } }
         return noErr
     }, 1, &spec, ctx, nil)
-    let id = EventHotKeyID(signature: OSType(0x50413332), id: 1) // 'PA32'
-    let st = RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
-    log("hotkey Option+S: \(st == noErr ? "registered" : "failed \(st)")")
+    for (n, key, name) in [(UInt32(1), kVK_ANSI_S, "Option+S"), (UInt32(2), kVK_ANSI_E, "Option+E")] {
+        let id = EventHotKeyID(signature: OSType(0x50413332), id: n) // 'PA32'
+        let st = RegisterEventHotKey(UInt32(key), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRefs[Int(n) - 1])
+        log("hotkey \(name): \(st == noErr ? "registered" : "failed \(st)")")
+    }
 }
 
 // MARK: - self test
@@ -528,18 +608,28 @@ let playItem = NSMenuItem(title: "今すぐ再生", action: #selector(Controller
 playItem.keyEquivalentModifierMask = [.option]
 playItem.target = controller
 menu.addItem(playItem)
+let ecoItem = NSMenuItem(title: "今すぐ節電", action: #selector(Controller.ecoNow), keyEquivalent: "e")
+ecoItem.keyEquivalentModifierMask = [.option]
+ecoItem.target = controller
+menu.addItem(ecoItem)
 menu.addItem(.separator())
-let quitItem = NSMenuItem(title: "終了（次のログインで再び起動）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+let quitItem = NSMenuItem(title: "終了（次のログインで再び起動）", action: #selector(Controller.quit), keyEquivalent: "")
+quitItem.target = controller
 menu.addItem(quitItem)
 statusItem.menu = menu
 
-registerHotKey(controller)
+registerHotKeys(controller)
 
 // launchctl kill SIGUSR1 gui/$(id -u)/local.workos.pa32qcv-idle-video
 signal(SIGUSR1, SIG_IGN)
 let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
 usr1.setEventHandler { controller.playNow() }
 usr1.resume()
+// launchctl kill SIGUSR2 gui/$(id -u)/local.workos.pa32qcv-idle-video（今すぐ節電）
+signal(SIGUSR2, SIG_IGN)
+let usr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+usr2.setEventHandler { controller.ecoNow() }
+usr2.resume()
 
 log("start: idle=\(opts.idleSeconds)s screen=\(opts.screenName.isEmpty ? "all" : opts.screenName) catalog=\(library.all.count)")
 let timer = Timer(timeInterval: 0.25, target: controller, selector: #selector(Controller.tick), userInfo: nil, repeats: true)
