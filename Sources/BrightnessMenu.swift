@@ -23,16 +23,16 @@ final class BrightnessMenu: NSObject, NSMenuDelegate {
     }
 
     private struct Change {
-        let display: ExternalDisplay
+        let control: BrightnessControl
         let value: Int
         let verify: Bool
     }
 
     private var items: [NSMenuItem] = []
     private var rows: [CGDirectDisplayID: Row] = [:]
-    private var displays: [CGDirectDisplayID: ExternalDisplay] = [:]
+    private var displays: [CGDirectDisplayID: BrightnessControl] = [:]
     private var refreshID = 0
-    private var pending: [UInt64: Change] = [:]
+    private var pending: [CGDirectDisplayID: Change] = [:]
     private var draining = false
     private let lock = NSLock()
 
@@ -49,10 +49,12 @@ final class BrightnessMenu: NSObject, NSMenuDelegate {
         rows.removeAll()
         displays.removeAll()
         var hardware: [CGDirectDisplayID: DisplayHardwareID] = [:]
+        var hdr: Set<CGDirectDisplayID> = []
         for screen in NSScreen.screens {
             let id = BrightnessKeys.displayID(screen)
             guard id != 0, !BrightnessKeys.isBuiltin(screen) else { continue }
             hardware[id] = DisplayHardwareID(screen: id)
+            if screen.maximumExtendedDynamicRangeColorComponentValue > 1 { hdr.insert(id) }
             let title = NSMenuItem(title: "\(screen.localizedName) の明るさ", action: nil, keyEquivalent: "")
             title.isEnabled = false
             let item = NSMenuItem()
@@ -68,14 +70,14 @@ final class BrightnessMenu: NSObject, NSMenuDelegate {
         items.append(separator)
 
         let targets = hardware
+        let hdrTargets = hdr
         ddcQueue.async {
-            let matched = ExternalDisplay.match(targets)
-            let values = matched.compactMapValues { $0.read(0x10) }
+            let controls = BrightnessControl.available(targets, hdr: hdrTargets)
             DispatchQueue.main.async {
                 guard self.refreshID == refresh else { return }
-                self.displays = matched
+                self.displays = controls.mapValues(\.control)
                 for (id, row) in self.rows {
-                    guard let value = values[id], value.max > 0 else {
+                    guard let value = controls[id]?.value else {
                         row.label.stringValue = "—"
                         continue
                     }
@@ -131,9 +133,9 @@ final class BrightnessMenu: NSObject, NSMenuDelegate {
         guard let row = rows[id], row.slider === slider, slider.isEnabled,
               let display = displays[id] else { return }
         updateLabel(row)
-        let change = Change(display: display, value: Int(slider.doubleValue.rounded()), verify: verify)
+        let change = Change(control: display, value: Int(slider.doubleValue.rounded()), verify: verify)
         lock.lock()
-        pending[display.entryID] = change
+        pending[id] = change
         let needsDrain = !draining
         draining = true
         lock.unlock()
@@ -148,11 +150,9 @@ final class BrightnessMenu: NSObject, NSMenuDelegate {
         lock.unlock()
         guard !changes.isEmpty else { return }
         for change in changes {
+            let ok = change.control.write(change.value, verify: change.verify)
             if change.verify {
-                let ok = change.display.write(0x10, change.value)
                 log("brightness slider: \(change.value) \(ok ? "ok" : "failed")")
-            } else {
-                change.display.send(0x10, change.value)
             }
         }
         ddcQueue.async { self.flush() }

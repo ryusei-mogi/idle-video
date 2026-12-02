@@ -152,14 +152,27 @@ struct ExternalDisplay {
     }
 }
 
-// 内蔵ディスプレイ（MacBook）の明るさは DisplayServices（非公開フレームワーク）で読み書きする。
-enum BuiltinBrightness {
+// macOS が直接調整できる画面の明るさは DisplayServices で読み書きする。
+enum NativeBrightness {
     typealias Get = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     typealias Set = @convention(c) (CGDirectDisplayID, Float) -> Int32
     static let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
     static let getFn: Get? = handle.flatMap { dlsym($0, "DisplayServicesGetBrightness") }.map { unsafeBitCast($0, to: Get.self) }
     static let setFn: Set? = handle.flatMap { dlsym($0, "DisplayServicesSetBrightness") }.map { unsafeBitCast($0, to: Set.self) }
 
+    static func get(_ id: CGDirectDisplayID) -> Float? {
+        guard let getFn, setFn != nil else { return nil }
+        var value: Float = 0
+        guard getFn(id, &value) == 0, value.isFinite, (0...1).contains(value) else { return nil }
+        return value
+    }
+
+    static func set(_ id: CGDirectDisplayID, _ value: Float) -> Bool {
+        setFn?(id, value) == 0
+    }
+}
+
+enum BuiltinBrightness {
     static func displayID() -> CGDirectDisplayID? {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
@@ -167,13 +180,64 @@ enum BuiltinBrightness {
         return ids.prefix(Int(n)).first { CGDisplayIsBuiltin($0) != 0 }
     }
     static func get() -> Float? {
-        guard let id = displayID(), let f = getFn else { return nil }
-        var v: Float = 0
-        return f(id, &v) == 0 ? v : nil
+        displayID().flatMap { NativeBrightness.get($0) }
     }
     static func set(_ v: Float) -> Bool {
-        guard let id = displayID(), let f = setFn else { return false }
-        return f(id, v) == 0
+        guard let id = displayID() else { return false }
+        return NativeBrightness.set(id, v)
+    }
+}
+
+/// 一覧とキーで同じ明るさを扱う。HDRでDDCの値が固定される画面はmacOSの輝度を優先する。
+enum BrightnessControl {
+    case ddc(ExternalDisplay)
+    case native(CGDirectDisplayID)
+
+    static func available(_ screens: [CGDirectDisplayID: DisplayHardwareID], hdr: Set<CGDirectDisplayID>)
+        -> [CGDirectDisplayID: (control: BrightnessControl, value: (current: Int, max: Int))] {
+        let matched = ExternalDisplay.match(screens)
+        var result: [CGDirectDisplayID: (BrightnessControl, (current: Int, max: Int))] = [:]
+        for id in screens.keys {
+            var candidates: [BrightnessControl] = [.native(id)]
+            if let display = matched[id] {
+                candidates.insert(.ddc(display), at: hdr.contains(id) ? 1 : 0)
+            }
+            for control in candidates {
+                if let value = control.read(), value.max > 0 {
+                    result[id] = (control, value)
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    func read() -> (current: Int, max: Int)? {
+        switch self {
+        case .ddc(let display): return display.read(0x10)
+        case .native(let id): return NativeBrightness.get(id).map { (Int(($0 * 10_000).rounded()), 10_000) }
+        }
+    }
+
+    @discardableResult
+    func write(_ value: Int, verify: Bool) -> Bool {
+        switch self {
+        case .ddc(let display):
+            return verify ? display.write(0x10, value) : display.send(0x10, value)
+        case .native(let id):
+            guard NativeBrightness.set(id, Float(value) / 10_000) else { return false }
+            guard verify else { return true }
+            return read().map { abs($0.current - value) <= 5 } ?? false
+        }
+    }
+
+    func adjust(regular: Int, fine: Int) -> (current: Int, max: Int)? {
+        guard let value = read(), value.max > 0 else { return nil }
+        let delta = regular * max(1, value.max / 16) + fine * max(1, value.max / 64)
+        let target = min(value.max, max(0, value.current + delta))
+        guard target == value.current || write(target, verify: true) else { return nil }
+        log("brightness keys: \(value.current) -> \(target)")
+        return (target, value.max)
     }
 }
 

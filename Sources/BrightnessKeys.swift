@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 
 // 明るさキー（F1／F2、fn+F1／F2）を、マウスカーソルがある画面に効かせる。
@@ -8,11 +9,16 @@ import CoreGraphics
 // キーの横取り（CGEventTap）には「アクセシビリティ」の許可が要る。
 
 final class BrightnessKeys {
+    private enum Key: Hashable {
+        case media(Int)
+        case function(Int64)
+    }
+
     static let shared = BrightnessKeys()
     private var tap: CFMachPort?
-    private var routes: [CGDirectDisplayID: ExternalDisplay] = [:]
+    private var routes: [CGDirectDisplayID: BrightnessControl] = [:]
     private var routeVersion = 0
-    private var capturedKeys: Set<Int> = []
+    private var capturedKeys: Set<Key> = []
     private var pending: [CGDirectDisplayID: (regular: Int, fine: Int, frame: NSRect)] = [:]
     private var adjusting = false
     private let hud = BrightnessHUD()
@@ -50,9 +56,13 @@ final class BrightnessKeys {
         }
         if let tap {
             if !active { CGEvent.tapEnable(tap: tap, enable: true) }
+            if routes.isEmpty { refreshRoutes() }
             return
         }
-        let mask = CGEventMask(1) << 14 // NX_SYSDEFINED
+        // ファンクションキーとして送られる設定でも F1/F2 を扱う。
+        let mask = (CGEventMask(1) << 14) // NX_SYSDEFINED
+            | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
         let me = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, ctx in
@@ -70,30 +80,47 @@ final class BrightnessKeys {
 
     func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            capturedKeys.removeAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        guard let ns = NSEvent(cgEvent: event), ns.type == .systemDefined, ns.subtype.rawValue == 8 else {
-            return Unmanaged.passUnretained(event)
+        if type == .keyDown || type == .keyUp {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            guard code == Int64(kVK_F1) || code == Int64(kVK_F2) else { return Unmanaged.passUnretained(event) }
+            let key = Key.function(code)
+            if type == .keyUp {
+                return capturedKeys.remove(key) != nil ? nil : Unmanaged.passUnretained(event)
+            }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) != 0, !capturedKeys.contains(key) {
+                return Unmanaged.passUnretained(event)
+            }
+            let modifiers = event.flags.intersection([.maskShift, .maskAlternate, .maskCommand, .maskControl])
+            let fine = modifiers == [.maskAlternate, .maskShift]
+            guard modifiers.isEmpty || fine else { return Unmanaged.passUnretained(event) }
+            return adjustFromKey(key, up: code == Int64(kVK_F2), fine: fine, event: event)
         }
-        let keyCode = (ns.data1 & 0xFFFF0000) >> 16
+
+        guard type.rawValue == 14, let ns = NSEvent(cgEvent: event), ns.type == .systemDefined,
+              ns.subtype.rawValue == 8 else { return Unmanaged.passUnretained(event) }
+        let code = (ns.data1 & 0xFFFF0000) >> 16
         let phase = (ns.data1 & 0xFF00) >> 8
         // NX_KEYTYPE_BRIGHTNESS_UP = 2, NX_KEYTYPE_BRIGHTNESS_DOWN = 3
-        guard keyCode == 2 || keyCode == 3 else { return Unmanaged.passUnretained(event) }
+        guard code == 2 || code == 3 else { return Unmanaged.passUnretained(event) }
+        let key = Key.media(code)
         if phase == 0xB {
-            return capturedKeys.remove(keyCode) != nil ? nil : Unmanaged.passUnretained(event)
+            return capturedKeys.remove(key) != nil ? nil : Unmanaged.passUnretained(event)
         }
         guard phase == 0xA else { return Unmanaged.passUnretained(event) }
-        if wakeFromEco?() == true {
-            capturedKeys.insert(keyCode)
-            return nil
-        }
-        guard let screen = Self.screenUnderCursor(), let display = routes[Self.displayID(screen)] else {
+        let fine = ns.modifierFlags.contains(.option) && ns.modifierFlags.contains(.shift)
+        return adjustFromKey(key, up: code == 2, fine: fine, event: event)
+    }
+
+    private func adjustFromKey(_ key: Key, up: Bool, fine: Bool, event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard let screen = Self.screenUnderCursor(), routes[Self.displayID(screen)] != nil else {
             return Unmanaged.passUnretained(event)
         }
-        capturedKeys.insert(keyCode)
-        let fine = ns.modifierFlags.contains(.option) && ns.modifierFlags.contains(.shift)
-        adjust(up: keyCode == 2, fine: fine, display: display, screen: screen)
+        capturedKeys.insert(key)
+        if wakeFromEco?() != true { adjust(up: up, fine: fine, screen: screen) }
         return nil // 外部ディスプレイの分は macOS に渡さない（内蔵が変わらないように）
     }
 
@@ -114,20 +141,23 @@ final class BrightnessKeys {
         routes.removeAll()
         pending.removeAll()
         guard tap != nil else { return }
-        let ids = NSScreen.screens.filter { !Self.isBuiltin($0) }.map(Self.displayID).filter { $0 != 0 }
-        let targets = Dictionary(uniqueKeysWithValues: ids.map { ($0, DisplayHardwareID(screen: $0)) })
+        let screens = NSScreen.screens.filter { !Self.isBuiltin($0) && Self.displayID($0) != 0 }
+        let targets = Dictionary(uniqueKeysWithValues: screens.map {
+            let id = Self.displayID($0)
+            return (id, DisplayHardwareID(screen: id))
+        })
+        let hdr = Set(screens.filter { $0.maximumExtendedDynamicRangeColorComponentValue > 1 }.map(Self.displayID))
         guard !targets.isEmpty else { return }
         ddcQueue.async {
-            let supported = ExternalDisplay.match(targets).filter { ($0.value.read(0x10)?.max ?? 0) > 0 }
+            let supported = BrightnessControl.available(targets, hdr: hdr).mapValues(\.control)
             DispatchQueue.main.async {
                 if self.routeVersion == version { self.routes = supported }
             }
         }
     }
 
-    private func adjust(up: Bool, fine: Bool, display: ExternalDisplay, screen: NSScreen) {
+    private func adjust(up: Bool, fine: Bool, screen: NSScreen) {
         let id = Self.displayID(screen)
-        guard routes[id]?.entryID == display.entryID else { return }
         var change = pending[id] ?? (regular: 0, fine: 0, frame: screen.frame)
         if fine { change.fine += up ? 1 : -1 } else { change.regular += up ? 1 : -1 }
         pending[id] = change
@@ -143,17 +173,22 @@ final class BrightnessKeys {
         let version = routeVersion
         ddcQueue.async {
             for (id, change) in work {
-                guard let display = targets[id], let value = display.read(0x10), value.max > 0 else {
-                    log("brightness keys: read failed")
-                    continue
+                guard let control = targets[id] else { continue }
+                var route = control
+                var value = route.adjust(regular: change.regular, fine: change.fine)
+                if value == nil, case .ddc = control {
+                    route = .native(id)
+                    value = route.adjust(regular: change.regular, fine: change.fine)
                 }
-                let delta = change.regular * max(1, value.max / 16) + change.fine * max(1, value.max / 64)
-                let next = min(value.max, max(0, value.current + delta))
-                guard next == value.current || display.send(0x10, next) else { continue }
-                log("brightness keys: \(value.current) -> \(next)")
+                let finalRoute = route, adjusted = value
                 DispatchQueue.main.async {
-                    if self.routeVersion == version {
-                        self.hud.show(ratio: Double(next) / Double(value.max), on: change.frame)
+                    guard self.routeVersion == version else { return }
+                    if let adjusted {
+                        self.routes[id] = finalRoute
+                        self.hud.show(ratio: Double(adjusted.current) / Double(adjusted.max), on: change.frame)
+                    } else {
+                        self.routes[id] = nil
+                        log("brightness keys: screen did not accept brightness changes")
                     }
                 }
             }
