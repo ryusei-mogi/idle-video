@@ -2,8 +2,9 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import IOKit.hid
 
-// 明るさ専用キーと、fn フラグ付きで届く F1／F2 をカーソル下の画面に効かせる。
+// 明るさ専用キーと、地球儀キーを保持したときの F1／F2 をカーソル下の画面に効かせる。
 // カーソルが調整できる外部ディスプレイにあるときだけ、キーを受け取る。
 // 内蔵ディスプレイにあるときは何もせず、いつもどおり macOS に渡す。
 // キーの横取り（CGEventTap）には「アクセシビリティ」の許可が要る。
@@ -15,6 +16,10 @@ final class BrightnessKeys {
     private var routeVersion = 0
     private var capturedKeys: Set<Int> = []
     private var capturedFunctionKeys: Set<Int64> = []
+    private var globeHeld = false
+    private var globeKeyboards: GlobeKeyboards?
+    private var lastQuartzPress: [Bool: TimeInterval] = [:]
+    private var lastHIDAdjustment: [Bool: TimeInterval] = [:]
     private var pending: [CGDirectDisplayID: (regular: Int, fine: Int, frame: NSRect)] = [:]
     private var adjusting = false
     private let hud = BrightnessHUD()
@@ -42,6 +47,11 @@ final class BrightnessKeys {
                 self.tap = nil
                 capturedKeys.removeAll()
                 capturedFunctionKeys.removeAll()
+                globeHeld = false
+                globeKeyboards?.stop()
+                globeKeyboards = nil
+                lastQuartzPress.removeAll()
+                lastHIDAdjustment.removeAll()
                 refreshRoutes()
             }
             if prompt {
@@ -54,11 +64,13 @@ final class BrightnessKeys {
         if let tap {
             if !active { CGEvent.tapEnable(tap: tap, enable: true) }
             if routes.isEmpty { refreshRoutes() }
+            globeKeyboards?.refresh()
             return
         }
         let mask = (CGEventMask(1) << 14) // NX_SYSDEFINED
             | (CGEventMask(1) << CGEventType.keyDown.rawValue)
             | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
         let me = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, ctx in
@@ -71,6 +83,9 @@ final class BrightnessKeys {
         CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         refreshRoutes()
+        let keyboards = GlobeKeyboards { [weak self] up in self?.handleHIDPress(up: up) }
+        globeKeyboards = keyboards
+        keyboards.refresh()
         log("brightness keys: started")
     }
 
@@ -78,7 +93,14 @@ final class BrightnessKeys {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             capturedKeys.removeAll()
             capturedFunctionKeys.removeAll()
+            globeHeld = false
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .flagsChanged {
+            if event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Function) {
+                globeHeld = event.flags.contains(.maskSecondaryFn)
+            }
             return Unmanaged.passUnretained(event)
         }
         if type == .keyDown || type == .keyUp {
@@ -95,7 +117,7 @@ final class BrightnessKeys {
         }
         guard phase == 0xA else { return Unmanaged.passUnretained(event) }
         let fine = ns.modifierFlags.contains(.option) && ns.modifierFlags.contains(.shift)
-        guard adjustFromKey(up: code == 2, fine: fine) else { return Unmanaged.passUnretained(event) }
+        guard adjustFromQuartz(up: code == 2, fine: fine) else { return Unmanaged.passUnretained(event) }
         capturedKeys.insert(code)
         return nil // 外部ディスプレイの分は macOS に渡さない（内蔵が変わらないように）
     }
@@ -110,12 +132,39 @@ final class BrightnessKeys {
         if repeatKey, !capturedFunctionKeys.contains(code) { return passthrough }
         let modifiers = event.flags.intersection([.maskAlternate, .maskShift, .maskCommand, .maskControl])
         let fine = modifiers == [.maskAlternate, .maskShift]
-        guard event.flags.contains(.maskSecondaryFn), modifiers.isEmpty || fine,
-              adjustFromKey(up: code == Int64(kVK_F2), fine: fine) else {
+        // 標準 F1／F2 のイベント自体にも .maskSecondaryFn が付く。
+        guard globeHeld, modifiers.isEmpty || fine,
+              adjustFromQuartz(up: code == Int64(kVK_F2), fine: fine) else {
             return repeatKey ? nil : passthrough
         }
         capturedFunctionKeys.insert(code)
         return nil
+    }
+
+    private func adjustFromQuartz(up: Bool, fine: Bool) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let hid = lastHIDAdjustment.removeValue(forKey: up), now - hid < 0.06 { return true }
+        guard adjustFromKey(up: up, fine: fine) else { return false }
+        lastQuartzPress[up] = now
+        return true
+    }
+
+    private func handleHIDPress(up: Bool) {
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        let modifiers = flags.intersection([.maskAlternate, .maskShift, .maskCommand, .maskControl])
+        let fine = modifiers == [.maskAlternate, .maskShift]
+        guard modifiers.isEmpty || fine else { return }
+        let began = ProcessInfo.processInfo.systemUptime
+        // 同じ操作が Quartz にも届くときは、その処理を優先する。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+            guard let self, self.active else { return }
+            if let quartz = self.lastQuartzPress[up], abs(quartz - began) < 0.045 {
+                self.lastQuartzPress.removeValue(forKey: up)
+                return
+            }
+            guard self.adjustFromKey(up: up, fine: fine) else { return }
+            self.lastHIDAdjustment[up] = ProcessInfo.processInfo.systemUptime
+        }
     }
 
     private func adjustFromKey(up: Bool, fine: Bool) -> Bool {
@@ -197,6 +246,87 @@ final class BrightnessKeys {
                 self.flushAdjustments()
             }
         }
+    }
+}
+
+/// 一部のAppleキーボードでは地球儀＋F1／F2がQuartzに届かない。
+/// 地球儀、F1、F2をHID要素として公開するキーボードから、その3キーだけを読む。
+private final class GlobeKeyboards {
+    private static let keyboard: UInt32 = 0x07
+    private static let topCase: UInt32 = 0x00ff
+    private static let globe: UInt32 = 0x03
+    private static let f1: UInt32 = 0x3a
+    private static let f2: UInt32 = 0x3b
+
+    private final class Keyboard {
+        let pressed: (Bool) -> Void
+        var globeHeld = false
+
+        init(pressed: @escaping (Bool) -> Void) {
+            self.pressed = pressed
+        }
+
+        func receive(_ value: IOHIDValue) {
+            let element = IOHIDValueGetElement(value)
+            let page = IOHIDElementGetUsagePage(element)
+            let usage = IOHIDElementGetUsage(element)
+            if page == topCase, usage == globe {
+                globeHeld = IOHIDValueGetIntegerValue(value) != 0
+            } else if page == keyboard, (usage == f1 || usage == f2), globeHeld,
+                      IOHIDValueGetIntegerValue(value) != 0 {
+                pressed(usage == f2)
+            }
+        }
+    }
+
+    private let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    private let pressed: (Bool) -> Void
+    private var keyboards: [IOHIDDevice: Keyboard] = [:]
+
+    init(pressed: @escaping (Bool) -> Void) {
+        self.pressed = pressed
+        IOHIDManagerSetDeviceMatching(manager, [
+            kIOHIDDeviceUsagePageKey: 0x01,
+            kIOHIDDeviceUsageKey: 0x06,
+        ] as CFDictionary)
+    }
+
+    func refresh() {
+        guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return }
+        for device in Array(keyboards.keys) where !devices.contains(device) { remove(device) }
+        for device in devices where keyboards[device] == nil { add(device) }
+    }
+
+    func stop() {
+        for device in Array(keyboards.keys) { remove(device) }
+    }
+
+    private func add(_ device: IOHIDDevice) {
+        let wanted: [[String: UInt32]] = [
+            [kIOHIDElementUsagePageKey: Self.topCase, kIOHIDElementUsageKey: Self.globe],
+            [kIOHIDElementUsagePageKey: Self.keyboard, kIOHIDElementUsageKey: Self.f1],
+            [kIOHIDElementUsagePageKey: Self.keyboard, kIOHIDElementUsageKey: Self.f2],
+        ]
+        guard wanted.allSatisfy({ criteria in
+            let elements = IOHIDDeviceCopyMatchingElements(device, criteria as CFDictionary, 0) as? [IOHIDElement]
+            return elements?.contains { IOHIDElementGetType($0) == kIOHIDElementTypeInput_Button } == true
+        }), IOHIDDeviceOpen(device, 0) == kIOReturnSuccess else { return }
+
+        let keyboard = Keyboard(pressed: pressed)
+        keyboards[device] = keyboard
+        IOHIDDeviceSetInputValueMatchingMultiple(device, wanted as CFArray)
+        IOHIDDeviceRegisterInputValueCallback(device, { context, result, _, value in
+            guard result == kIOReturnSuccess, let context else { return }
+            Unmanaged<Keyboard>.fromOpaque(context).takeUnretainedValue().receive(value)
+        }, Unmanaged.passUnretained(keyboard).toOpaque())
+        IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    }
+
+    private func remove(_ device: IOHIDDevice) {
+        IOHIDDeviceRegisterInputValueCallback(device, nil, nil)
+        IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDDeviceClose(device, 0)
+        keyboards.removeValue(forKey: device)
     }
 }
 
