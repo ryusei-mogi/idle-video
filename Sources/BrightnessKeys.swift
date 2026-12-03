@@ -1,9 +1,9 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 
-// 明るさ専用キーを、マウスカーソルがある画面に効かせる。
-// 標準のファンクションキー設定では、fn+F1／F2 が明るさ専用キーになる。
+// 明るさ専用キーと、fn フラグ付きで届く F1／F2 をカーソル下の画面に効かせる。
 // カーソルが調整できる外部ディスプレイにあるときだけ、キーを受け取る。
 // 内蔵ディスプレイにあるときは何もせず、いつもどおり macOS に渡す。
 // キーの横取り（CGEventTap）には「アクセシビリティ」の許可が要る。
@@ -14,6 +14,7 @@ final class BrightnessKeys {
     private var routes: [CGDirectDisplayID: BrightnessControl] = [:]
     private var routeVersion = 0
     private var capturedKeys: Set<Int> = []
+    private var capturedFunctionKeys: Set<Int64> = []
     private var pending: [CGDirectDisplayID: (regular: Int, fine: Int, frame: NSRect)] = [:]
     private var adjusting = false
     private let hud = BrightnessHUD()
@@ -40,6 +41,7 @@ final class BrightnessKeys {
                 CFMachPortInvalidate(tap)
                 self.tap = nil
                 capturedKeys.removeAll()
+                capturedFunctionKeys.removeAll()
                 refreshRoutes()
             }
             if prompt {
@@ -54,7 +56,9 @@ final class BrightnessKeys {
             if routes.isEmpty { refreshRoutes() }
             return
         }
-        let mask = CGEventMask(1) << 14 // NX_SYSDEFINED
+        let mask = (CGEventMask(1) << 14) // NX_SYSDEFINED
+            | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
         let me = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, ctx in
@@ -73,8 +77,12 @@ final class BrightnessKeys {
     func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             capturedKeys.removeAll()
+            capturedFunctionKeys.removeAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
+        }
+        if type == .keyDown || type == .keyUp {
+            return handleFunctionKey(type, event)
         }
         guard type.rawValue == 14, let ns = NSEvent(cgEvent: event), ns.type == .systemDefined,
               ns.subtype.rawValue == 8 else { return Unmanaged.passUnretained(event) }
@@ -87,12 +95,33 @@ final class BrightnessKeys {
         }
         guard phase == 0xA else { return Unmanaged.passUnretained(event) }
         let fine = ns.modifierFlags.contains(.option) && ns.modifierFlags.contains(.shift)
-        guard let screen = Self.screenUnderCursor(), routes[Self.displayID(screen)] != nil else {
-            return Unmanaged.passUnretained(event)
-        }
+        guard adjustFromKey(up: code == 2, fine: fine) else { return Unmanaged.passUnretained(event) }
         capturedKeys.insert(code)
-        if wakeFromEco?() != true { adjust(up: code == 2, fine: fine, screen: screen) }
         return nil // 外部ディスプレイの分は macOS に渡さない（内蔵が変わらないように）
+    }
+
+    private func handleFunctionKey(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        let passthrough = Unmanaged.passUnretained(event)
+        guard code == Int64(kVK_F1) || code == Int64(kVK_F2) else { return passthrough }
+        if type == .keyUp { return capturedFunctionKeys.remove(code) != nil ? nil : passthrough }
+
+        let repeatKey = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if repeatKey, !capturedFunctionKeys.contains(code) { return passthrough }
+        let modifiers = event.flags.intersection([.maskAlternate, .maskShift, .maskCommand, .maskControl])
+        let fine = modifiers == [.maskAlternate, .maskShift]
+        guard event.flags.contains(.maskSecondaryFn), modifiers.isEmpty || fine,
+              adjustFromKey(up: code == Int64(kVK_F2), fine: fine) else {
+            return repeatKey ? nil : passthrough
+        }
+        capturedFunctionKeys.insert(code)
+        return nil
+    }
+
+    private func adjustFromKey(up: Bool, fine: Bool) -> Bool {
+        guard let screen = Self.screenUnderCursor(), routes[Self.displayID(screen)] != nil else { return false }
+        if wakeFromEco?() != true { adjust(up: up, fine: fine, screen: screen) }
+        return true
     }
 
     static func screenUnderCursor() -> NSScreen? {
